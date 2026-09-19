@@ -111,7 +111,6 @@ def install() -> None:
 
     class EventMessageType:  # noqa: D101
         ALL = "all"
-        GROUP_MESSAGE = "group"
         PRIVATE_MESSAGE = "private"
 
     class PermissionType:  # noqa: D101

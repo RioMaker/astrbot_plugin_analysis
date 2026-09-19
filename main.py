@@ -300,9 +300,13 @@ class AnalysisPlugin(Star):
     # ==================================================================
     # 记录钩子
     # ==================================================================
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_group_message(self, event: AstrMessageEvent):
-        """记录所有群消息（不回复、不中断事件传播）。"""
+        """记录所有群消息（不回复、不中断事件传播）。
+
+        使用 ALL 而非 GROUP_MESSAGE：官方文档只保证 ALL / PRIVATE_MESSAGE 存在，
+        群聊判定由 ``event.get_group_id()`` 在 ``_record_event`` 内完成。
+        """
         if not self._flag("record", "enabled", default=True):
             return
         try:
@@ -322,7 +326,7 @@ class AnalysisPlugin(Star):
 
     @filter.after_message_sent()
     async def after_message_sent(self, event: AstrMessageEvent):
-        """记录 bot 自己的回复，用于复盘时配对上下文。"""
+        """记录 bot 自己在群里发出的回复，用于复盘时配对上下文。"""
         if not self._flag("record", "record_bot_replies", default=True):
             return
         try:
