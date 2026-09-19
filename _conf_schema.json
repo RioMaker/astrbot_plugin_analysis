@@ -1,0 +1,167 @@
+{
+  "record": {
+    "description": "记录设置",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用消息记录",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后不再写入新记录，但已有数据仍可用于生成报告。"
+      },
+      "record_bot_replies": {
+        "description": "同时记录 bot 自己的回复",
+        "type": "bool",
+        "default": true,
+        "hint": "记录 bot 回复后，复盘时能把“群友提问 + bot 回答”配对展示，复盘质量更高。"
+      },
+      "group_whitelist": {
+        "description": "只记录这些群（留空表示记录所有群）",
+        "type": "list",
+        "default": [],
+        "hint": "填写群号，例如 [\"123456789\"]。留空即记录全部群聊。"
+      },
+      "group_blacklist": {
+        "description": "不记录这些群",
+        "type": "list",
+        "default": []
+      },
+      "retention_days": {
+        "description": "数据保留天数",
+        "type": "int",
+        "default": 90,
+        "hint": "超期消息会在每天自动清理（0 表示永久保留）。报告与统计只基于仍在库中的数据。"
+      },
+      "max_content_chars": {
+        "description": "单条消息入库最大字数",
+        "type": "int",
+        "default": 600,
+        "hint": "超长消息会被截断，避免数据库膨胀；截断处会标记 …"
+      },
+      "ignore_prefixes": {
+        "description": "不记录以这些前缀开头的消息",
+        "type": "list",
+        "default": ["#", "//"]
+      },
+      "bot_aliases": {
+        "description": "bot 的称呼（用于判定“点名”）",
+        "type": "list",
+        "default": ["bot", "Bot", "BOT", "可可子", "kkz", "机器人"]
+      }
+    }
+  },
+  "report": {
+    "description": "报告设置",
+    "type": "object",
+    "items": {
+      "default_format": {
+        "description": "默认报告格式",
+        "type": "string",
+        "default": "word",
+        "options": ["word", "pdf", "md", "txt"]
+      },
+      "send_mode": {
+        "description": "报告发送位置",
+        "type": "string",
+        "default": "current",
+        "options": ["current", "admin_pm"],
+        "hint": "current = 发到触发指令的会话；admin_pm = 私聊发给 AstrBot 管理员。"
+      },
+      "extra_recipients": {
+        "description": "额外接收报告的会话 UMO 或群号",
+        "type": "list",
+        "default": [],
+        "hint": "可填 unified_msg_origin（如 aiocqhttp:GroupMessage:123456789）或纯群号（需与当前平台同源），留空则不发。"
+      },
+      "keep_reports": {
+        "description": "保留最近多少份报告文件",
+        "type": "int",
+        "default": 20
+      },
+      "max_llm_chars": {
+        "description": "送入 LLM 的素材字数上限",
+        "type": "int",
+        "default": 12000,
+        "hint": "越大越完整但越慢越贵；超出部分按活跃度抽样截断。"
+      }
+    }
+  },
+  "llm": {
+    "description": "模型设置",
+    "type": "object",
+    "items": {
+      "provider_id": {
+        "description": "汇总专用模型（留空使用当前会话模型）",
+        "type": "string",
+        "default": "",
+        "_special": "select_provider"
+      },
+      "timeout_seconds": {
+        "description": "单次 LLM 请求超时（秒）",
+        "type": "int",
+        "default": 120,
+        "hint": "长区间复盘建议 120 秒以上。"
+      },
+      "max_retries": {
+        "description": "LLM 请求失败重试次数",
+        "type": "int",
+        "default": 2
+      },
+      "redact_sensitive": {
+        "description": "发送前脱敏（密钥、token、密码、手机号、QQ 号）",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "access": {
+    "description": "权限设置",
+    "type": "object",
+    "items": {
+      "admin_only": {
+        "description": "仅 AstrBot 管理员可用",
+        "type": "bool",
+        "default": true
+      },
+      "extra_admins": {
+        "description": "额外授权用户 ID",
+        "type": "list",
+        "default": [],
+        "hint": "当“仅管理员可用”开启时，这里填写的用户也可以执行指令。"
+      },
+      "notify_waiting": {
+        "description": "生成过程中先回一条“正在生成”提示",
+        "type": "bool",
+        "default": true
+      },
+      "allow_group_config": {
+        "description": "允许在群里用指令临时开关记录",
+        "type": "bool",
+        "default": false,
+        "hint": "关闭时 /analysis record off 只能私聊或在管理群执行。"
+      }
+    }
+  },
+  "advanced": {
+    "description": "高级设置",
+    "type": "object",
+    "items": {
+      "timezone": {
+        "description": "统计时区",
+        "type": "string",
+        "default": "Asia/Shanghai"
+      },
+      "batch_flush_seconds": {
+        "description": "记录写入批量刷新间隔（秒）",
+        "type": "float",
+        "default": 2.0,
+        "hint": "越小越实时、写入越频繁；0.5~5 之间即可。"
+      },
+      "debug_log": {
+        "description": "输出调试日志",
+        "type": "bool",
+        "default": false
+      }
+    }
+  }
+}
