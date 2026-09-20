@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+import uuid
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,7 @@ if __package__:
         render_report,
     )
     from .usage_store import ROLE_BOT, CallRecord, UsageStore
+    from .storage_guard import MIB, StorageCapacityError, StorageGuard
 else:  # pragma: no cover - 以扁平目录加载时的兼容路径
     from aggregate import (
         build_digest_material,
@@ -139,11 +141,12 @@ else:  # pragma: no cover - 以扁平目录加载时的兼容路径
         render_report,
     )
     from usage_store import ROLE_BOT, CallRecord, UsageStore
+    from storage_guard import MIB, StorageCapacityError, StorageGuard
 
 PLUGIN_NAME = "astrbot_plugin_analysis"
 PLUGIN_AUTHOR = "Rio"
 PLUGIN_DESC = "汇总各群 bot 调用情况并按关注点复盘群聊内容，输出 Word/PDF 报告"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_REPO = "https://github.com/RioMaker/astrbot_plugin_analysis"
 
 COMMAND = "analysis"
@@ -178,6 +181,12 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "advanced.timezone": "Asia/Shanghai",
     "advanced.batch_flush_seconds": 2.0,
     "advanced.debug_log": False,
+    "storage.max_total_mb": 1024,
+    "storage.min_free_mb": 2048,
+    "storage.warning_percent": 80,
+    "storage.check_interval_seconds": 60,
+    "storage.max_file_mb": 16,
+    "storage.max_pending_records": 2000,
 }
 
 
@@ -203,18 +212,45 @@ class AnalysisPlugin(Star):
         self.exports_dir.mkdir(parents=True, exist_ok=True)
 
         self.store = UsageStore(self.data_dir / "analysis.sqlite3")
+        self.storage_guard = StorageGuard(
+            self.data_dir,
+            max_bytes=as_int(self._cfg("storage", "max_total_mb"), 1024, minimum=1)
+            * MIB,
+            min_free_bytes=as_int(self._cfg("storage", "min_free_mb"), 2048, minimum=1)
+            * MIB,
+            warning_percent=as_int(
+                self._cfg("storage", "warning_percent"), 80, minimum=1, maximum=99
+            ),
+            logger=logger,
+        )
+        self.storage_guard.refresh()
+        self.store.storage_guard = self.storage_guard
+        self._storage_task: asyncio.Task | None = None
+        self._output_lock = asyncio.Lock()
         self.recorder = MessageRecorder(
             self.store,
             flush_interval=as_float(
-                self._cfg("advanced", "batch_flush_seconds", default=2.0), 2.0, minimum=0.2
+                self._cfg("advanced", "batch_flush_seconds", default=2.0),
+                2.0,
+                minimum=0.2,
             ),
             logger=logger,
             debug=self._flag("advanced", "debug_log", default=False),
+            max_pending=as_int(
+                self._cfg("storage", "max_pending_records"),
+                2000,
+                minimum=200,
+                maximum=20000,
+            ),
         )
         self.summarizer = LlmSummarizer(
             provider_id=self._str("llm", "provider_id", default=""),
-            timeout=as_float(self._cfg("llm", "timeout_seconds", default=120), 120, minimum=5),
-            max_retries=as_int(self._cfg("llm", "max_retries", default=2), 2, minimum=0, maximum=5),
+            timeout=as_float(
+                self._cfg("llm", "timeout_seconds", default=120), 120, minimum=5
+            ),
+            max_retries=as_int(
+                self._cfg("llm", "max_retries", default=2), 2, minimum=0, maximum=5
+            ),
             logger=logger,
             debug=self._flag("advanced", "debug_log", default=False),
         )
@@ -294,8 +330,28 @@ class AnalysisPlugin(Star):
     async def initialize(self) -> None:
         """插件加载完成后启动后台写入任务。"""
         self.recorder.start()
+        if self._storage_task is None or self._storage_task.done():
+            self._storage_task = asyncio.create_task(self._watch_storage())
         self._started = True
         logger.info("[analysis] 已启动，数据目录：%s", self.data_dir)
+
+    async def _watch_storage(self) -> None:
+        interval = as_int(
+            self._cfg("storage", "check_interval_seconds"), 60, minimum=5, maximum=3600
+        )
+        while True:
+            await asyncio.sleep(interval)
+            await asyncio.to_thread(self.storage_guard.refresh, retry=True)
+
+    def _artifact_limit(self) -> int:
+        return (
+            as_int(self._cfg("storage", "max_file_mb"), 16, minimum=1, maximum=1024)
+            * MIB
+        )
+
+    @staticmethod
+    def _storage_denied(exc: StorageCapacityError) -> str:
+        return f"存储保护已阻止本次新增写入：{exc}。\n已有记录保留，请释放空间或调整存储配置；/analysis status 可重新检测。"
 
     # ==================================================================
     # 记录钩子
@@ -318,8 +374,13 @@ class AnalysisPlugin(Star):
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: Any = None):
         """bot 真正被调用时补标记，并记录一次调用事件。"""
+        if not self.storage_guard.accepting:
+            self.recorder.dropped += 1
+            return
         try:
             await self._mark_called(event)
+        except StorageCapacityError:
+            self.recorder.dropped += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning("[analysis] 标记调用失败：%r", exc)
         return
@@ -374,20 +435,19 @@ class AnalysisPlugin(Star):
         aliases = detect_alias_hits(
             str(getattr(event, "message_str", "") or ""), self._bot_aliases()
         )
+        call = CallRecord(
+            message_id=message_id,
+            ts=int(time.time()),
+            kind="llm",
+            group_id=group_id,
+            platform_id=platform_id,
+            sender_id=event_sender_id(event),
+            ok=True,
+        )
         await asyncio.to_thread(
             self.store.mark_called, platform_id, message_id, aliases
         )
-        self.recorder.enqueue_call(
-            CallRecord(
-                message_id=message_id,
-                ts=int(time.time()),
-                kind="llm",
-                group_id=group_id,
-                platform_id=platform_id,
-                sender_id=event_sender_id(event),
-                ok=True,
-            )
-        )
+        await asyncio.to_thread(self.recorder.enqueue_call, call)
 
     async def _record_bot_reply(self, event: AstrMessageEvent) -> None:
         """记录 bot 发出的回复内容。"""
@@ -540,7 +600,8 @@ class AnalysisPlugin(Star):
             if not self._is_authorized(event, kind="report"):
                 yield event.plain_result(self._deny(event))
                 return
-            yield event.plain_result(self._status_text())
+            await asyncio.to_thread(self.storage_guard.refresh, retry=True)
+            yield event.plain_result(await asyncio.to_thread(self._status_text))
             return
         if keyword in {"export", "导出"}:
             async for item in self._do_export(event, raw):
@@ -549,9 +610,7 @@ class AnalysisPlugin(Star):
         if keyword in {"record", "记录"}:
             yield event.plain_result(self._record_switch(event, raw))
             return
-        yield event.plain_result(
-            f"未知子指令「{action}」。\n\n{render_help()}"
-        )
+        yield event.plain_result(f"未知子指令「{action}」。\n\n{render_help()}")
 
     # ------------------------------------------------------------------
     # report / digest
@@ -635,6 +694,23 @@ class AnalysisPlugin(Star):
         return "\n".join(lines)
 
     async def _produce(self, event: AstrMessageEvent, spec: QuerySpec, *, kind: str):
+        if self._output_lock.locked():
+            yield event.plain_result("已有报告或导出正在生成，请完成后再试。")
+            return
+        async with self._output_lock:
+            try:
+                await asyncio.to_thread(
+                    self.storage_guard.require, self._artifact_limit() + MIB
+                )
+            except StorageCapacityError as exc:
+                yield event.plain_result(self._storage_denied(exc))
+                return
+            async for result in self._produce_report(event, spec, kind=kind):
+                yield result
+
+    async def _produce_report(
+        self, event: AstrMessageEvent, spec: QuerySpec, *, kind: str
+    ):
         """统一的生产流程：取数 → 调模型 → 渲染 → 发送。"""
         tz = self._tz()
         group_ids = list(spec.group_ids)
@@ -659,7 +735,9 @@ class AnalysisPlugin(Star):
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("[analysis] 统计失败")
-            yield event.plain_result(f"统计失败：{type(exc).__name__}。已写入插件日志。")
+            yield event.plain_result(
+                f"统计失败：{type(exc).__name__}。已写入插件日志。"
+            )
             return
 
         if stats.empty:
@@ -701,16 +779,17 @@ class AnalysisPlugin(Star):
                 focus=spec.focus,
                 tz=tz,
             )
-            material_summary = (
-                f"复盘素材：{material['message_count']} 条消息"
-                + ("（已达长度上限，仅覆盖最近部分）" if material["truncated"] else "")
+            material_summary = f"复盘素材：{material['message_count']} 条消息" + (
+                "（已达长度上限，仅覆盖最近部分）" if material["truncated"] else ""
             )
             transcript = self._prepare_material(material["transcript"])
             prompt = build_digest_prompt(
                 label=material["label"],
                 group_label=material["group_label"],
                 focus=material["focus"],
-                evidence=[self._prepare_material(item) for item in material["evidence"]],
+                evidence=[
+                    self._prepare_material(item) for item in material["evidence"]
+                ],
                 transcript=transcript,
                 stats_overview=self._stats_digest_text(stats),
                 truncated=material["truncated"],
@@ -720,7 +799,9 @@ class AnalysisPlugin(Star):
             )
 
         if llm_result and not llm_result.ok:
-            warnings.append(f"LLM 汇总未成功：{llm_result.fallback_reason()}（报告只含统计部分）")
+            warnings.append(
+                f"LLM 汇总未成功：{llm_result.fallback_reason()}（报告只含统计部分）"
+            )
         if llm_result and llm_result.ok and llm_result.text:
             for section in self._llm_sections(llm_result.text, kind=kind):
                 sections.append(section)
@@ -735,7 +816,9 @@ class AnalysisPlugin(Star):
                 + "、".join(f"{key} {value}" for key, value in usage.items() if value)
             )
         if notes:
-            sections.append(ReportSection(kind="bullets", heading="生成说明", lines=notes))
+            sections.append(
+                ReportSection(kind="bullets", heading="生成说明", lines=notes)
+            )
 
         title = "Bot 调用汇总报告" if kind == "report" else "群聊内容复盘报告"
         doc = ReportDoc(
@@ -753,15 +836,24 @@ class AnalysisPlugin(Star):
         )
 
         try:
-            path = await asyncio.to_thread(
-                render_report, doc, self._report_path(kind, spec), spec.fmt
+            path = self._report_path(kind, spec)
+            await asyncio.to_thread(
+                self.storage_guard.write_artifact,
+                path,
+                lambda stream: render_report(doc, path, spec.fmt, stream=stream),
+                max_bytes=self._artifact_limit(),
             )
+        except StorageCapacityError as exc:
+            yield event.plain_result(self._storage_denied(exc))
+            return
         except ReportRenderError as exc:
             yield event.plain_result(f"报告生成失败：{exc}")
             return
         except Exception as exc:  # noqa: BLE001
             logger.exception("[analysis] 渲染报告失败")
-            yield event.plain_result(f"报告生成失败：{type(exc).__name__}。已写入插件日志。")
+            yield event.plain_result(
+                f"报告生成失败：{type(exc).__name__}。已写入插件日志。"
+            )
             return
 
         await asyncio.to_thread(self._prune_reports)
@@ -853,7 +945,7 @@ class AnalysisPlugin(Star):
             "📈 记录状态",
             f"记录开关：{'开启' if self._flag('record', 'enabled', default=True) else '已关闭'}",
             f"记录 bot 回复：{'是' if self._flag('record', 'record_bot_replies', default=True) else '否'}",
-            f"数据保留：{self._num('record', 'retention_days') or 0} 天",
+            f"数据保留配置：{self._num('record', 'retention_days') or 0} 天（自动清理尚未启用）",
             f"时区：{tz}",
             f"数据库：{human_size(self.store.db_size())}",
             f"覆盖群聊：{len(rows)} 个",
@@ -863,6 +955,8 @@ class AnalysisPlugin(Star):
             f"（重复跳过 {self.recorder.skipped}，失败 {self.recorder.failures}）",
             f"汇总模型：{self.summarizer.provider_id or '跟随当前会话模型'}",
             f"运行时长：{int((time.time() - self._started_at) // 60)} 分钟",
+            f"容量保护或队列上限跳过记录：{self.recorder.dropped} 条（本次运行累计）",
+            self.storage_guard.describe(),
         ]
         limit = self._num("report", "keep_reports") or 0
         if limit:
@@ -874,6 +968,14 @@ class AnalysisPlugin(Star):
         if not self._is_authorized(event, kind="report"):
             yield event.plain_result(self._deny(event))
             return
+        if self._output_lock.locked():
+            yield event.plain_result("已有报告或导出正在生成，请完成后再试。")
+            return
+        async with self._output_lock:
+            async for result in self._export(event, raw):
+                yield result
+
+    async def _export(self, event: AstrMessageEvent, raw: str):
         parsed = parse_spec(
             "export",
             args=[raw],
@@ -887,36 +989,61 @@ class AnalysisPlugin(Star):
             yield event.plain_result(f"参数有误：{parsed.error}")
             return
         spec = parsed.spec
-        rows = await asyncio.to_thread(
-            self.store.fetch_messages,
+        count = await asyncio.to_thread(
+            self.store.count_messages,
             start=int(spec.start.timestamp()),
             end=int(spec.end.timestamp()),
             group_ids=spec.group_ids or None,
-            limit=500000,
         )
-        if not rows:
+        if not count:
             yield event.plain_result("所选范围内没有数据可导出。")
             return
         start_text = spec.start.strftime("%Y%m%d")
         end_text = spec.end.strftime("%Y%m%d")
         stamp = format_stamp(datetime.now(self._tz()))
-        path = self.exports_dir / f"messages_{start_text}_{end_text}_{stamp}.jsonl"
-        await asyncio.to_thread(self._write_jsonl, path, rows, spec)
+        path = (
+            self.exports_dir
+            / f"messages_{start_text}_{end_text}_{stamp}_{uuid.uuid4().hex[:12]}.jsonl"
+        )
+
+        def write_export(stream):
+            rows = self.store.iter_messages(
+                start=int(spec.start.timestamp()),
+                end=int(spec.end.timestamp()),
+                group_ids=spec.group_ids or None,
+            )
+            with contextlib.closing(rows):
+                return self._write_jsonl(stream, rows, spec)
+
+        try:
+            count = await asyncio.to_thread(
+                self.storage_guard.write_artifact,
+                path,
+                write_export,
+                max_bytes=self._artifact_limit(),
+            )
+        except StorageCapacityError as exc:
+            yield event.plain_result(self._storage_denied(exc))
+            return
+        except Exception:
+            logger.exception("[analysis] 导出失败")
+            yield event.plain_result("导出失败，未保留不完整文件，详情见插件日志。")
+            return
         yield event.chain_result(
             [
                 Comp.Plain(
-                    f"已导出 {len(rows)} 条原始记录（{spec.label} · {spec.group_label}）："
+                    f"已导出 {count} 条原始记录（{spec.label} · {spec.group_label}）："
                 ),
                 Comp.File(file=str(path), name=path.name),
             ]
         )
 
     @staticmethod
-    def _write_jsonl(path: Path, rows: list[dict[str, Any]], spec: QuerySpec) -> None:
+    def _write_jsonl(handle, rows, spec: QuerySpec) -> int:
         import json
 
-        with path.open("w", encoding="utf-8") as handle:
-            handle.write(
+        handle.write(
+            (
                 json.dumps(
                     {
                         "type": "meta",
@@ -928,9 +1055,17 @@ class AnalysisPlugin(Star):
                     ensure_ascii=False,
                 )
                 + "\n"
+            ).encode("utf-8")
+        )
+        count = 0
+        for row in rows:
+            handle.write(
+                (json.dumps(row, ensure_ascii=False, default=str) + "\n").encode(
+                    "utf-8"
+                )
             )
-            for row in rows:
-                handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+            count += 1
+        return count
 
     def _record_switch(self, event: AstrMessageEvent, raw: str) -> str:
         """临时开关记录。"""
@@ -1128,10 +1263,15 @@ class AnalysisPlugin(Star):
         return result
 
     def _report_path(self, kind: str, spec: QuerySpec) -> Path:
-        suffix = {"word": "docx", "pdf": "pdf", "md": "md", "txt": "txt"}.get(spec.fmt, "docx")
+        suffix = {"word": "docx", "pdf": "pdf", "md": "md", "txt": "txt"}.get(
+            spec.fmt, "docx"
+        )
         stamp = format_stamp(datetime.now(self._tz()))
         scope = "all" if not spec.group_ids else "-".join(spec.group_ids[:3])
-        return self.reports_dir / f"{kind}_{scope}_{stamp}.{suffix}"
+        return (
+            self.reports_dir
+            / f"{kind}_{scope}_{stamp}_{uuid.uuid4().hex[:12]}.{suffix}"
+        )
 
     def _prune_reports(self) -> None:
         """只保留最近 N 份报告文件。"""
@@ -1254,6 +1394,11 @@ class AnalysisPlugin(Star):
     # ==================================================================
     async def terminate(self) -> None:
         """插件卸载/重载时落盘剩余记录。"""
+        if self._storage_task is not None:
+            self._storage_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._storage_task
+            self._storage_task = None
         await self.recorder.shutdown()
         self._started = False
         logger.info("[analysis] 已停止，累计写入 %d 条记录", self.recorder.written)

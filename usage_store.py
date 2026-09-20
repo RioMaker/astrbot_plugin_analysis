@@ -13,8 +13,36 @@ import uuid
 from collections.abc import Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any
+
+from .storage_guard import MIB, StorageGuard
+
+
+def _guarded_write(method):
+    """让消息、调用事件和生成日志使用同一个容量门禁。"""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        guard = self.storage_guard
+        if guard is None:
+            return method(self, *args, **kwargs)
+        reserve = MIB
+        if method.__name__ in {"insert_messages", "insert_calls"}:
+            records = args[0] if args else kwargs.get("records", ())
+            reserve += sum(
+                16384 + len(str(getattr(row, "content", "")).encode("utf-8")) * 8
+                for row in records
+            )
+        elif method.__name__ in {"purge_before", "optimize"}:
+            reserve += self.db_size() * 2
+        return guard.run_write(
+            lambda: method(self, *args, **kwargs), reserve_bytes=reserve
+        )
+
+    return wrapped
+
 
 # 关键词分组：报告与复盘都按这四类归纳
 KEYWORD_GROUPS: dict[str, tuple[str, ...]] = {
@@ -204,6 +232,7 @@ class UsageStore:
     """群聊使用情况数据库。"""
 
     def __init__(self, path: Path | str) -> None:
+        self.storage_guard: StorageGuard | None = None
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection:
@@ -232,6 +261,7 @@ class UsageStore:
     # ------------------------------------------------------------------
     # 写入
     # ------------------------------------------------------------------
+    @_guarded_write
     def insert_messages(self, records: Sequence[MessageRecord]) -> int:
         """批量写入消息，返回实际新增条数（重复消息会被忽略）。"""
         if not records:
@@ -272,7 +302,14 @@ class UsageStore:
                 inserted = connection.total_changes - before
 
                 hit_rows = [
-                    (row.message_id, row.group_id, row.sender_id, word, category, int(row.ts))
+                    (
+                        row.message_id,
+                        row.group_id,
+                        row.sender_id,
+                        word,
+                        category,
+                        int(row.ts),
+                    )
                     for row in rows
                     for word, category in row.keywords
                 ]
@@ -329,7 +366,10 @@ class UsageStore:
                     )
         return inserted
 
-    def mark_called(self, platform_id: str, message_id: str, aliases: Sequence[str] = ()) -> int:
+    @_guarded_write
+    def mark_called(
+        self, platform_id: str, message_id: str, aliases: Sequence[str] = ()
+    ) -> int:
         """把某条消息标记为“触发了 bot”。"""
         if not message_id:
             return 0
@@ -361,6 +401,7 @@ class UsageStore:
                     )
         return changed
 
+    @_guarded_write
     def insert_calls(self, records: Sequence[CallRecord]) -> int:
         """写入 bot 调用事件（用于统计触发次数与耗时）。"""
         if not records:
@@ -392,6 +433,7 @@ class UsageStore:
                 )
                 return connection.total_changes - before
 
+    @_guarded_write
     def log_llm(
         self,
         *,
@@ -428,6 +470,7 @@ class UsageStore:
                     ),
                 )
 
+    @_guarded_write
     def purge_before(self, cutoff: int) -> dict[str, int]:
         """清理早于 cutoff 的消息、调用与关键词记录。"""
         removed: dict[str, int] = {}
@@ -446,6 +489,7 @@ class UsageStore:
                     removed[table] = cursor.rowcount or 0
         return removed
 
+    @_guarded_write
     def optimize(self) -> None:
         """回收空间并更新统计信息。"""
         with closing(self._connect()) as connection:
@@ -820,6 +864,20 @@ class UsageStore:
         with closing(self._connect()) as connection:
             rows = connection.execute(sql, [*params, int(limit)]).fetchall()
         return [dict(row) for row in rows]
+
+    def iter_messages(self, *, start: int, end: int, group_ids=None):
+        """按固定批次读取导出数据，避免一次装入几十万条消息。"""
+        where, params = self._scope(start, end, group_ids)
+        with closing(self._connect()) as connection:
+            cursor = connection.execute(
+                f"""SELECT message_id, platform_id, ts, role, group_id, group_name,
+                           sender_id, sender_name, content, content_type, called_bot, bot_aliases
+                      FROM messages WHERE {where} ORDER BY ts ASC, id ASC""",
+                params,
+            )
+            while rows := cursor.fetchmany(200):
+                for row in rows:
+                    yield dict(row)
 
     def fetch_recent_messages(
         self,

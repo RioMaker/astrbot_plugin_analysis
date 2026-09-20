@@ -2,7 +2,7 @@ name: astrbot_plugin_analysis
 display_name: 调用汇总分析
 short_desc: 记录各群 bot 使用情况，一键生成调用汇总报告与群聊复盘。
 desc: 静默记录所有群聊消息并标记哪些真正触发了本 bot，支持通过 /analysis 指令让 LLM 汇总指定时间段或群聊范围的调用情况，输出 Word/PDF/Markdown/TXT 报告；也支持按 bug、报错、群友反馈等关注点精读原文，产出优化建议。
-version: "1.0.0"
+version: "1.1.0"
 author: Rio
 repo: "https://github.com/RioMaker/astrbot_plugin_analysis"
 astrbot_version: ">=4.17.0"

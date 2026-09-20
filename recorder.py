@@ -1,7 +1,7 @@
 """记录器：把收到的群消息整理成入库记录，并做去重与批量落盘。
 
-写入采用“写后即忘”的队列：钩子函数只负责入队，真正的 SQLite 写入由后台任务批量完成，
-避免阻塞 AstrBot 的消息处理流程。
+消息采用有界队列：钩子负责入队，SQLite 写入由后台任务批量完成；
+失败批次保留重试，容量不足时跳过新增记录并计数。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from collections import deque
 from typing import Any
 
 from .analysis_utils import as_str_list, sanitize_text
+from .storage_guard import StorageCapacityError
 from .usage_store import (
     ROLE_BOT,
     ROLE_USER,
@@ -250,22 +251,27 @@ class MessageRecorder:
         *,
         flush_interval: float = 2.0,
         batch_size: int = 200,
+        max_pending: int = 2000,
         logger: Any = None,
         debug: bool = False,
     ) -> None:
         self.store = store
         self.flush_interval = max(0.2, float(flush_interval))
         self.batch_size = max(10, int(batch_size))
+        self.max_pending = max(self.batch_size, int(max_pending))
         self.logger = logger
         self.debug = debug
         self._queue: deque[MessageRecord] = deque()
         self._dedupe: deque[str] = deque(maxlen=4000)
         self._dedupe_set: set[str] = set()
         self._task: asyncio.Task[None] | None = None
+        self._flush_task: asyncio.Task[int] | None = None
+        self._flush_lock = asyncio.Lock()
         self._closing = False
         self.written = 0
         self.skipped = 0
         self.failures = 0
+        self.dropped = 0
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -273,6 +279,7 @@ class MessageRecorder:
     def start(self) -> None:
         """启动后台写入任务（在事件循环内调用）。"""
         if self._task is None or self._task.done():
+            self._closing = False
             self._task = asyncio.create_task(self._worker())
 
     async def shutdown(self, *, flush: bool = True) -> None:
@@ -285,14 +292,26 @@ class MessageRecorder:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
             self._task = None
+        if self._flush_task is not None:
+            await self._flush_task
+            self._flush_task = None
         if flush:
-            await self.flush()
+            while self._queue:
+                before = len(self._queue)
+                await self.flush()
+                if len(self._queue) >= before:
+                    self._log(
+                        "warning",
+                        "关闭时还有 %d 条未落盘记录（写入失败或容量保护），未继续重试",
+                        len(self._queue),
+                    )
+                    break
 
     async def _worker(self) -> None:
         try:
             while not self._closing:
                 await asyncio.sleep(self.flush_interval)
-                await self.flush()
+                self._schedule_flush()
         except asyncio.CancelledError:  # pragma: no cover - 正常关闭路径
             raise
 
@@ -312,6 +331,14 @@ class MessageRecorder:
 
     def enqueue_message(self, record: MessageRecord) -> None:
         """把一条消息放入写入队列。"""
+        guard = self.store.storage_guard
+        if (
+            self._closing
+            or len(self._queue) >= self.max_pending
+            or (guard is not None and not guard.accepting)
+        ):
+            self.dropped += 1
+            return
         self._queue.append(record)
         if len(self._queue) >= self.batch_size:
             self._schedule_flush()
@@ -320,6 +347,8 @@ class MessageRecorder:
         """写入 bot 调用事件（量小，直接落盘）。"""
         try:
             self.store.insert_calls([record])
+        except StorageCapacityError:
+            self.dropped += 1
         except Exception as exc:  # noqa: BLE001
             self.failures += 1
             self._log("warning", "写入调用事件失败：%r", exc)
@@ -329,10 +358,15 @@ class MessageRecorder:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self.flush())
+        if not self._closing and (self._flush_task is None or self._flush_task.done()):
+            self._flush_task = loop.create_task(self.flush())
 
     async def flush(self) -> int:
         """把队列里的记录批量写入数据库。"""
+        async with self._flush_lock:
+            return await self._flush_batch()
+
+    async def _flush_batch(self) -> int:
         if not self._queue:
             return 0
         batch: list[MessageRecord] = []
@@ -341,8 +375,17 @@ class MessageRecorder:
         try:
             inserted = await asyncio.to_thread(self.store.insert_messages, batch)
         except Exception as exc:  # noqa: BLE001
+            # 原队列前端保留失败批次；优先保住已接收消息，丢弃超出内存上限的最新消息。
+            self._queue.extendleft(reversed(batch))
+            while len(self._queue) > self.max_pending:
+                self._queue.pop()
+                self.dropped += 1
+            if isinstance(exc, StorageCapacityError):
+                return 0
             self.failures += 1
-            self._log("error", "批量写入失败，丢弃 %d 条记录：%r", len(batch), exc)
+            self._log(
+                "error", "批量写入失败，保留 %d 条记录等待重试：%r", len(batch), exc
+            )
             return 0
         self.written += inserted
         self.skipped += len(batch) - inserted

@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
+from .storage_guard import StorageCapacityError
+
 
 @dataclass
 class ReportSection:
@@ -288,17 +290,21 @@ def _docx_core_props(doc: ReportDoc) -> str:
 def _write_docx(doc: ReportDoc, target: Path) -> None:
     """把 ``doc`` 写成最小但完全合法的 OOXML ``.docx`` 包。"""
     styles = _DOCX_STYLES_TEMPLATE.format(w=_W_NS, fonts=_DOCX_FONTS)
-    parts = (("[Content_Types].xml", _DOCX_CONTENT_TYPES),
-             ("_rels/.rels", _DOCX_ROOT_RELS),
-             ("word/document.xml", _docx_document_xml(doc)),
-             ("word/styles.xml", styles),
-             ("word/_rels/document.xml.rels", _DOCX_DOCUMENT_RELS),
-             ("docProps/core.xml", _docx_core_props(doc)),
-             ("docProps/app.xml", _DOCX_APP_PROPS))
+    parts = (
+        ("[Content_Types].xml", _DOCX_CONTENT_TYPES),
+        ("_rels/.rels", _DOCX_ROOT_RELS),
+        ("word/document.xml", _docx_document_xml(doc)),
+        ("word/styles.xml", styles),
+        ("word/_rels/document.xml.rels", _DOCX_DOCUMENT_RELS),
+        ("docProps/core.xml", _docx_core_props(doc)),
+        ("docProps/app.xml", _DOCX_APP_PROPS),
+    )
     try:
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
             for name, content in parts:
                 zf.writestr(name, content.encode("utf-8"))
+    except (StorageCapacityError, OSError):
+        raise
     except Exception as exc:  # noqa: BLE001 - 统一转成 ReportRenderError
         raise ReportRenderError(f"生成 .docx 失败: {exc}") from exc
 
@@ -469,32 +475,51 @@ def _build_pdf(doc: ReportDoc, target: Path, font_name: str) -> None:
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import cm
     from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
     styles = _pdf_styles(font_name, _resolve_pdf_bold_font(font_name))
     margin, story = 2 * cm, []
     story.append(Paragraph(_pdf_markup(doc.title), styles["title"]))
     if _has_text(doc.subtitle):
         story.append(Paragraph(_pdf_markup(doc.subtitle), styles["subtitle"]))
-    story.extend(Paragraph(_pdf_markup(m), styles["meta"])
-                 for m in doc.meta_lines or [] if _has_text(m))
+    story.extend(
+        Paragraph(_pdf_markup(m), styles["meta"])
+        for m in doc.meta_lines or []
+        if _has_text(m)
+    )
     story.append(Spacer(1, 8))
     for section in doc.sections or []:
         if _has_text(section.heading):
             story.append(Paragraph(_pdf_markup(section.heading), styles["heading"]))
         kind = _section_kind(section)
         if kind == "table":
-            table = _pdf_table(section, styles["cell"], styles["head_cell"],
-                               A4[0] - 2 * margin)
+            table = _pdf_table(
+                section, styles["cell"], styles["head_cell"], A4[0] - 2 * margin
+            )
             story.extend([table, Spacer(1, 10)] if table is not None else [])
         elif kind == "bullets":
-            story.extend(Paragraph("• " + _pdf_markup(ln), styles["bullet"])
-                         for ln in section.lines or [] if _has_text(ln))
+            story.extend(
+                Paragraph("• " + _pdf_markup(ln), styles["bullet"])
+                for ln in section.lines or []
+                if _has_text(ln)
+            )
         else:
-            story.extend(Paragraph(_pdf_markup(ln), styles["body"]) if _has_text(ln)
-                         else Spacer(1, 6) for ln in section.lines or [])
-    SimpleDocTemplate(str(target), pagesize=A4, leftMargin=margin,
-                      rightMargin=margin, topMargin=margin, bottomMargin=margin,
-                      author="AstrBot", subject=_xml_safe(doc.subtitle),
-                      title=_xml_safe(doc.title) or "AstrBot Report").build(story)
+            story.extend(
+                Paragraph(_pdf_markup(ln), styles["body"])
+                if _has_text(ln)
+                else Spacer(1, 6)
+                for ln in section.lines or []
+            )
+    SimpleDocTemplate(
+        target if hasattr(target, "write") else str(target),
+        pagesize=A4,
+        leftMargin=margin,
+        rightMargin=margin,
+        topMargin=margin,
+        bottomMargin=margin,
+        author="AstrBot",
+        subject=_xml_safe(doc.subtitle),
+        title=_xml_safe(doc.title) or "AstrBot Report",
+    ).build(story)
 
 
 def _write_pdf(doc: ReportDoc, target: Path) -> None:
@@ -502,11 +527,18 @@ def _write_pdf(doc: ReportDoc, target: Path) -> None:
     font_name = _resolve_pdf_font()
     try:
         _build_pdf(doc, target, font_name)
+    except (StorageCapacityError, OSError):
+        raise
     except Exception as first:  # noqa: BLE001 - 需要按需求回退重试
         if font_name == _CID_FONT_NAME:
             raise ReportRenderError(f"生成 PDF 失败: {first}") from first
         try:
+            if hasattr(target, "seek"):
+                target.seek(0)
+                target.truncate(0)
             _build_pdf(doc, target, _CID_FONT_NAME)
+        except (StorageCapacityError, OSError):
+            raise
         except Exception as second:  # noqa: BLE001 - 回退也失败，报原始异常
             raise ReportRenderError(
                 f"生成 PDF 失败: {first}；回退 CID 字体后仍失败: {second}"
@@ -578,7 +610,9 @@ def plain_text(doc: ReportDoc) -> str:
     return _MULTI_BLANK_LINE.sub("\n\n", "\n".join(out)).strip() + "\n"
 
 
-def render_report(doc: ReportDoc, path: Path | str, fmt: str = "word") -> Path:
+def render_report(
+    doc: ReportDoc, path: Path | str, fmt: str = "word", *, stream=None
+) -> Path:
     """Render `doc` to `path`. Returns the written Path. Creates parent dirs."""
     target = Path(path)
     try:
@@ -586,14 +620,20 @@ def render_report(doc: ReportDoc, path: Path | str, fmt: str = "word") -> Path:
     except OSError as exc:
         raise ReportRenderError(f"创建目录 {target.parent} 失败: {exc}") from exc
     kind = normalize_format(fmt)
+    destination = stream if stream is not None else target
     if kind == "word":
-        _write_docx(doc, target)
+        _write_docx(doc, destination)
     elif kind == "pdf":
-        _write_pdf(doc, target)
+        _write_pdf(doc, destination)
     else:
         try:
-            target.write_text(markdown_text(doc) if kind == "md" else plain_text(doc),
-                              encoding="utf-8")
+            text = markdown_text(doc) if kind == "md" else plain_text(doc)
+            if stream is not None:
+                stream.write(text.encode("utf-8"))
+            else:
+                target.write_text(text, encoding="utf-8")
         except OSError as exc:
+            if stream is not None:
+                raise
             raise ReportRenderError(f"写入 {target} 失败: {exc}") from exc
     return target

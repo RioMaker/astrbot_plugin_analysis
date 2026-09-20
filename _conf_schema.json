@@ -30,7 +30,7 @@
         "description": "数据保留天数",
         "type": "int",
         "default": 90,
-        "hint": "超期消息会在每天自动清理（0 表示永久保留）。报告与统计只基于仍在库中的数据。"
+        "hint": "当前自动过期清理尚未接入，此项暂不生效。请使用存储容量保护防止持续新增数据耗尽空间。"
       },
       "max_content_chars": {
         "description": "单条消息入库最大字数",
@@ -139,6 +139,48 @@
         "type": "bool",
         "default": false,
         "hint": "关闭时 /analysis record off 只能私聊或在管理群执行。"
+      }
+    }
+  },
+  "storage": {
+    "description": "存储容量保护",
+    "type": "object",
+    "items": {
+      "max_total_mb": {
+        "description": "插件数据总额度（MiB）",
+        "type": "int",
+        "default": 1024,
+        "hint": "统计整个插件数据目录，包含数据库、WAL、报告、导出及其他文件。写入前预留本次操作空间，额度不足时暂停新增写入，不自动删除历史数据；最小 1。"
+      },
+      "min_free_mb": {
+        "description": "所在磁盘至少保留的空间（MiB）",
+        "type": "int",
+        "default": 2048,
+        "hint": "检查插件数据目录所在文件系统。低于安全余量时暂停新增写入；最小 1。容器需要挂载真实数据卷，本功能不读取云厂商账户配额。"
+      },
+      "warning_percent": {
+        "description": "插件额度预警比例（%）",
+        "type": "int",
+        "default": 80,
+        "hint": "状态变化写入 AstrBot 日志，并显示在 /analysis status 中。范围 1~99。"
+      },
+      "check_interval_seconds": {
+        "description": "后台容量复查间隔（秒）",
+        "type": "int",
+        "default": 60,
+        "hint": "空间恢复后允许重新写入；/analysis status 可立即复查。范围 5~3600。实际落盘前还会检查。"
+      },
+      "max_file_mb": {
+        "description": "单份报告或导出文件上限（MiB）",
+        "type": "int",
+        "default": 16,
+        "hint": "生成前预留该额度及额外 1 MiB 余量。超过上限取消生成并删除本次不完整文件，可缩小查询范围重试。范围 1~1024。"
+      },
+      "max_pending_records": {
+        "description": "待写入消息队列上限（条）",
+        "type": "int",
+        "default": 2000,
+        "hint": "容量保护期间停止接收新记录，失败批次保留在有界内存队列中等待重试。范围 200~20000；内存队列不是持久化备份。"
       }
     }
   },
