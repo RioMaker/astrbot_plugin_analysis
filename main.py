@@ -146,7 +146,7 @@ else:  # pragma: no cover - 以扁平目录加载时的兼容路径
 PLUGIN_NAME = "astrbot_plugin_analysis"
 PLUGIN_AUTHOR = "Rio"
 PLUGIN_DESC = "汇总各群 bot 调用情况并按关注点复盘群聊内容，输出 Word/PDF 报告"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 PLUGIN_REPO = "https://github.com/RioMaker/astrbot_plugin_analysis"
 
 COMMAND = "analysis"
